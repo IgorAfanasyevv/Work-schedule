@@ -105,22 +105,30 @@ export function saveLocalState(state: AppState, siteId: string) {
 
 const stateDocRef = (siteId: string) => doc(db!, STATE_COLLECTION, siteId);
 
+/**
+ * Sites whose shared document this tab has actually read from Firestore. Saving to any other site
+ * is refused: if the read failed (offline, timeout) the app would only be holding a blank default
+ * state, and the first edit would overwrite everyone's real schedule with it.
+ */
+const confirmedRemoteSites = new Set<string>();
+
 export async function loadRemoteState(siteId: string): Promise<AppState> {
   if (!db) return defaultState();
-  try {
-    const snap = await getDoc(stateDocRef(siteId));
-    if (snap.exists()) {
-      const payload = snap.data() as { data?: AppState };
-      if (payload.data) return withMigrations(payload.data);
+  // errors (offline, timeout, permissions) deliberately propagate to the caller - never fall back
+  // to a blank default here; the UI shows a "can't connect" screen instead
+  const snap = await getDoc(stateDocRef(siteId));
+  if (snap.exists()) {
+    const payload = snap.data() as { data?: AppState };
+    if (payload.data) {
+      confirmedRemoteSites.add(siteId);
+      return withMigrations(payload.data);
     }
-    // first run for this site: seed the document with the default state
-    const seed = defaultState();
-    await setDoc(stateDocRef(siteId), { data: seed, updatedAt: serverTimestamp() });
-    return seed;
-  } catch (e) {
-    console.error('remote load failed', e);
-    return defaultState();
   }
+  // first run for this site: seed the document with the default state
+  const seed = defaultState();
+  await setDoc(stateDocRef(siteId), { data: seed, updatedAt: serverTimestamp() });
+  confirmedRemoteSites.add(siteId);
+  return seed;
 }
 
 const pendingRemote: Record<string, AppState> = {};
@@ -129,10 +137,15 @@ const remoteSaveTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 function flushRemoteSite(siteId: string) {
   const pending = pendingRemote[siteId];
   if (pending === undefined || !db) return;
-  setDoc(stateDocRef(siteId), { data: pending, updatedAt: serverTimestamp() }, { merge: true }).catch((e) =>
-    console.error('remote save failed', e)
-  );
   delete pendingRemote[siteId];
+  try {
+    // setDoc can also throw synchronously (invalid data) - catch both kinds of failure
+    setDoc(stateDocRef(siteId), { data: pending, updatedAt: serverTimestamp() }, { merge: true }).catch((e) =>
+      console.error('remote save failed', e)
+    );
+  } catch (e) {
+    console.error('remote save failed', e);
+  }
   if (remoteSaveTimers[siteId]) {
     clearTimeout(remoteSaveTimers[siteId]);
     delete remoteSaveTimers[siteId];
@@ -141,6 +154,10 @@ function flushRemoteSite(siteId: string) {
 
 export function saveRemoteState(state: AppState, siteId: string) {
   if (!db) return;
+  if (!confirmedRemoteSites.has(siteId)) {
+    console.error(`remote save to "${siteId}" refused: its shared data was never loaded`);
+    return;
+  }
   pendingRemote[siteId] = state;
   // same reasoning as saveLocalState: deferred to the next tick instead of called synchronously
   // from inside a React state updater, and with no artificial delay beyond that
@@ -150,12 +167,20 @@ export function saveRemoteState(state: AppState, siteId: string) {
 /** subscribe to live changes for one site (from any tab/user); returns an unsubscribe function */
 export function subscribeRemoteState(siteId: string, onChange: (state: AppState) => void): () => void {
   if (!db) return () => {};
-  const unsubscribe = onSnapshot(stateDocRef(siteId), (snap) => {
-    if (snap.exists()) {
-      const payload = snap.data() as { data?: AppState };
-      if (payload.data) onChange(withMigrations(payload.data));
-    }
-  });
+  const unsubscribe = onSnapshot(
+    stateDocRef(siteId),
+    (snap) => {
+      if (snap.exists()) {
+        const payload = snap.data() as { data?: AppState };
+        if (payload.data) {
+          // real shared data arrived (possibly after the initial load failed) - saving is safe now
+          confirmedRemoteSites.add(siteId);
+          onChange(withMigrations(payload.data));
+        }
+      }
+    },
+    (e) => console.error('remote subscription failed', e)
+  );
   return unsubscribe;
 }
 

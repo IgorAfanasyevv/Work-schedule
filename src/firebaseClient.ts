@@ -1,5 +1,5 @@
 import { initializeApp, FirebaseApp } from 'firebase/app';
-import { getFirestore, Firestore } from 'firebase/firestore';
+import { initializeFirestore, Firestore } from 'firebase/firestore';
 
 const config = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -17,7 +17,10 @@ let firestore: Firestore | null = null;
 
 if (isFirebaseConfigured) {
   app = initializeApp(config);
-  firestore = getFirestore(app);
+  // without ignoreUndefinedProperties a single optional field left as `undefined` anywhere in the
+  // state (e.g. a day-off block with no reason) makes Firestore reject the WHOLE save - and every
+  // save after it, since that value stays in the state - so edits silently never reach the server
+  firestore = initializeFirestore(app, { ignoreUndefinedProperties: true });
 }
 
 export const db = firestore;

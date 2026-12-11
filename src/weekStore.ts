@@ -12,7 +12,7 @@ export function withCurrentInstances(s: AppState, instances: ShiftInstance[]): A
 }
 
 /** makes sure a given week has its own (initially blank) instances before we navigate to it or read from it */
-export function ensureWeekSeeded(s: AppState, weekStartDate: string): AppState {
+export function ensureWeekSeeded(s: AppState, weekStartDate: string, weekendReinforcement = true): AppState {
   if (s.weeks[weekStartDate]) return s;
-  return { ...s, weeks: { ...s.weeks, [weekStartDate]: buildTemplateInstances(s.shiftTypes) } };
+  return { ...s, weeks: { ...s.weeks, [weekStartDate]: buildTemplateInstances(s.shiftTypes, weekendReinforcement) } };
 }

@@ -1,6 +1,9 @@
 export interface SiteConfig {
   id: string;
   name: string;
+  /** how many workers every shift needs at this site (default 1). When generating the schedule,
+   *  each shift that has fewer slots than this gets extra slots with the same hours. */
+  staffPerShift?: number;
 }
 
 /**
@@ -9,10 +12,14 @@ export interface SiteConfig {
  * from one site can ever leak into or affect the other.
  */
 export const SITES: SiteConfig[] = [
-  { id: 'hagana-hasviva', name: 'הגנת הסביבה' },
-  { id: 'sar-hachutz', name: 'שר החוץ' },
+  { id: 'sarat-harevacha', name: 'שרת הרווחה' },
+  { id: 'hagana-hasviva', name: 'שר הגנת הסביבה' },
+  { id: 'sarat-hatikshoret', name: 'שרת התקשורת' },
+  { id: 'sar-hachutz', name: 'שר החוץ-2 במשמרת', staffPerShift: 2 },
 ];
 
-export const DEFAULT_SITE_ID = SITES[0].id;
+// keep the original default site (not simply the first in the list), so anyone who hasn't picked a
+// site yet still lands on the same data as before
+export const DEFAULT_SITE_ID = 'hagana-hasviva';
 
 export const CURRENT_SITE_STORAGE_KEY = 'shift-scheduler-current-site';

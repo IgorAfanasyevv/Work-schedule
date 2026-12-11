@@ -21,7 +21,34 @@ const NAV_ITEMS: { id: Tab; label: string }[] = [
 ];
 
 function Shell() {
-  const { tab, setTab, state, instances, isLoaded, isShared, sites, currentSiteId, switchSite } = useScheduler();
+  const { tab, setTab, state, instances, isLoaded, loadFailed, retryLoad, isShared, sites, currentSiteId, switchSite } =
+    useScheduler();
+
+  if (loadFailed) {
+    return (
+      <div style={{ padding: 60, textAlign: 'center', color: 'var(--text-dim)', lineHeight: 1.7 }}>
+        <div style={{ fontSize: 18, fontWeight: 700, color: 'var(--text)', marginBottom: 8 }}>
+          אין חיבור לשרת
+        </div>
+        <div>לא הצלחנו לטעון את הסידור המשותף. בדקו את החיבור לאינטרנט.</div>
+        <div style={{ marginBottom: 18 }}>הדף יתעדכן לבד כשהחיבור יחזור.</div>
+        <button
+          onClick={retryLoad}
+          style={{
+            padding: '8px 18px',
+            borderRadius: 8,
+            border: '1px solid var(--teal)',
+            background: 'rgba(79,209,197,.1)',
+            color: 'var(--teal)',
+            fontWeight: 700,
+            cursor: 'pointer',
+          }}
+        >
+          נסו שוב
+        </button>
+      </div>
+    );
+  }
 
   if (!isLoaded) {
     return (

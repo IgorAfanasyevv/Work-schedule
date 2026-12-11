@@ -14,6 +14,7 @@ import {
   assigneeLabel,
   buildCarryOverFromPreviousWeek,
   durationHours,
+  ensureMinStaffPerShift,
   findReplacements,
   findTwelveHourChains,
   generateFullSchedule,
@@ -27,6 +28,21 @@ import { isFirebaseConfigured } from './firebaseClient';
 import { addDaysISO, mostRecentSundayISO } from './dateUtils';
 import { currentInstances, withCurrentInstances, ensureWeekSeeded } from './weekStore';
 import { SITES, DEFAULT_SITE_ID, CURRENT_SITE_STORAGE_KEY } from './sites';
+
+/**
+ * Makes sure a week exists, and - at sites that need several workers per shift (e.g. שר החוץ: 2) -
+ * that this week shows an empty slot for each of them from the start, so they're visible in the
+ * table and filled by the generator under the same rules/preferences as any other slot.
+ */
+function seedWeekForSite(s: AppState, weekStartDate: string, siteId: string): AppState {
+  const staffPerShift = SITES.find((x) => x.id === siteId)?.staffPerShift ?? 1;
+  // such sites already have every shift doubled at its regular hours - no extra weekend slot that
+  // starts an hour later
+  const seeded = ensureWeekSeeded(s, weekStartDate, staffPerShift <= 1);
+  const week = seeded.weeks[weekStartDate];
+  const staffed = ensureMinStaffPerShift(week, seeded.shiftTypes, staffPerShift);
+  return staffed === week ? seeded : { ...seeded, weeks: { ...seeded.weeks, [weekStartDate]: staffed } };
+}
 
 export type Tab = 'dashboard' | 'schedule' | 'myshifts' | 'employees' | 'shifttypes' | 'refreshers';
 
@@ -72,6 +88,9 @@ interface Ctx {
   toast: (msg: string) => void;
   isGenerating: boolean;
   isLoaded: boolean;
+  /** true when the shared data couldn't be read (offline/timeout) - the app must not be used then */
+  loadFailed: boolean;
+  retryLoad: () => void;
   isShared: boolean;
 
   setWeekLabel: (label: string) => void;
@@ -119,7 +138,12 @@ export function useScheduler(): Ctx {
 
 export function SchedulerProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>(() => defaultState());
+  // the placeholder state shown before the first load - its week means nothing yet
+  const initialStateRef = React.useRef(state);
   const [isLoaded, setIsLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const retryLoad = useCallback(() => setLoadAttempt((n) => n + 1), []);
   const [tab, setTab] = useState<Tab>('dashboard');
   const [modal, setModal] = useState<ModalState>(null);
   const [calendarView, setCalendarView] = useState(false);
@@ -139,6 +163,7 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
   // site without needing currentSiteId in every single callback's dependency array
   const siteIdRef = React.useRef(currentSiteId);
   siteIdRef.current = currentSiteId;
+  const seedWeek = (s: AppState, weekStartDate: string) => seedWeekForSite(s, weekStartDate, siteIdRef.current);
 
   // Saturday-night shifts from the week right before this one can still be running into this
   // week's Sunday morning - since every week's data is fully independent, this is the only way
@@ -163,35 +188,51 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
     // an employee/instance id from the site we're leaving can't mean anything in the new one
     setModal(null);
     setSelectedEmployeeId(null);
-    loadState(siteId).then((s) => {
-      setState(ensureWeekSeeded(s, s.weekStartDate));
-      setIsLoaded(true);
-    });
+    // the load itself happens in the effect below, which reruns when currentSiteId changes
   }, []);
 
   // initial load (from Firestore if configured, otherwise from this browser's localStorage) —
   // reruns whenever the active site changes
   useEffect(() => {
     let cancelled = false;
-    loadState(currentSiteId).then((s) => {
-      if (!cancelled) {
-        setState(ensureWeekSeeded(s, s.weekStartDate));
-        setIsLoaded(true);
+    setIsLoaded(false);
+    setLoadFailed(false);
+    loadState(currentSiteId).then(
+      (s) => {
+        if (!cancelled) {
+          setState(seedWeek(s, s.weekStartDate));
+          setIsLoaded(true);
+        }
+      },
+      (e) => {
+        // never show (and let people edit) a blank default schedule in place of the real one
+        console.error('load failed', e);
+        if (!cancelled) setLoadFailed(true);
       }
-    });
+    );
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSiteId]);
+  }, [currentSiteId, loadAttempt]);
 
   // live updates from other tabs/users when Firebase is configured — resubscribes to the right
   // site's document whenever the active site changes
   useEffect(() => {
     if (!isFirebaseConfigured) return;
-    const unsubscribe = subscribeRemoteState(currentSiteId, (incoming) =>
-      setState((prev) => ensureWeekSeeded(incoming, prev.weekStartDate))
-    );
+    const unsubscribe = subscribeRemoteState(currentSiteId, (incoming) => {
+      // keep the week THIS person is looking at: otherwise someone else paging to another week
+      // would yank this screen to their week mid-edit (and the next edit would land there)
+      setState((prev) =>
+        prev === initialStateRef.current
+          ? seedWeek(incoming, incoming.weekStartDate)
+          : seedWeek({ ...incoming, weekStartDate: prev.weekStartDate }, prev.weekStartDate)
+      );
+      // the live listener keeps retrying on its own, so if the first load failed this is the
+      // moment the connection came back - recover without needing a manual retry
+      setLoadFailed(false);
+      setIsLoaded(true);
+    });
     return unsubscribe;
   }, [currentSiteId]);
 
@@ -260,7 +301,10 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
     // deferred so React can paint the "generating..." state before the (synchronous) computation runs
     setTimeout(() => {
       setState((s) => {
-        const generated = generateFullSchedule(s.employees, currentInstances(s), s.weekStartDate, carryOverFromPreviousWeek);
+        // sites that need several workers per shift (e.g. שר החוץ: 2) get the missing slots added first
+        const staffPerShift = SITES.find((x) => x.id === siteIdRef.current)?.staffPerShift ?? 1;
+        const template = ensureMinStaffPerShift(currentInstances(s), s.shiftTypes, staffPerShift);
+        const generated = generateFullSchedule(s.employees, template, s.weekStartDate, carryOverFromPreviousWeek);
         const unfilled = generated.filter((i) => needsAttention(generated, i)).length;
         const text =
           unfilled > 0
@@ -330,7 +374,7 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
   const navigateWeek = useCallback((direction: -1 | 1) => {
     setState((s) => {
       const newWeek = addDaysISO(s.weekStartDate, direction * 7);
-      const next = ensureWeekSeeded({ ...s, weekStartDate: newWeek }, newWeek);
+      const next = seedWeek({ ...s, weekStartDate: newWeek }, newWeek);
       saveState(next, siteIdRef.current);
       return next;
     });
@@ -339,7 +383,7 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
   const goToCurrentWeek = useCallback(() => {
     setState((s) => {
       const newWeek = mostRecentSundayISO();
-      const next = ensureWeekSeeded({ ...s, weekStartDate: newWeek }, newWeek);
+      const next = seedWeek({ ...s, weekStartDate: newWeek }, newWeek);
       saveState(next, siteIdRef.current);
       return next;
     });
@@ -351,7 +395,7 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
     setState((s) => {
       const [y, m, d] = dateISO.split('-').map(Number);
       const newWeek = mostRecentSundayISO(new Date(y, m - 1, d));
-      const next = ensureWeekSeeded({ ...s, weekStartDate: newWeek }, newWeek);
+      const next = seedWeek({ ...s, weekStartDate: newWeek }, newWeek);
       saveState(next, siteIdRef.current);
       return next;
     });
@@ -668,6 +712,17 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
       if (!e) return;
       const fromSiteId = siteIdRef.current;
 
+      // read the target site first: if that fails, the employee must stay where they are instead
+      // of being removed here and never arriving there
+      let targetState: AppState;
+      try {
+        targetState = await loadState(targetSiteId);
+      } catch (err) {
+        console.error('move employee to site failed', err);
+        toast('שגיאה בהעברת העובד לאתר החדש - אין חיבור לשרת');
+        return;
+      }
+
       setState((s) => {
         const weeks: AppState['weeks'] = {};
         for (const [wk, insts] of Object.entries(s.weeks)) {
@@ -680,7 +735,6 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
       });
 
       try {
-        const targetState = await loadState(targetSiteId);
         const movedEmployee: Employee = { ...e, blocks: [] };
         const merged: AppState = { ...targetState, employees: [...targetState.employees, movedEmployee] };
         saveState(merged, targetSiteId);
@@ -747,7 +801,8 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
           return true;
         });
         const additions: EmployeeBlock[] = dayOff
-          ? [{ scope: 'day', day, reason: reason || undefined, weekStartDate: week }]
+          ? // no `reason` key at all for a plain day off: Firestore rejects `undefined` field values
+            [reason ? { scope: 'day', day, reason, weekStartDate: week } : { scope: 'day', day, weekStartDate: week }]
           : blockedCategories.map((category) => ({ scope: 'category', day, category, weekStartDate: week }));
         const employees = s.employees.map((x) =>
           x.id === employeeId ? { ...x, blocks: [...kept, ...additions] } : x
@@ -951,6 +1006,8 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
       toast,
       isGenerating,
       isLoaded,
+      loadFailed,
+      retryLoad,
       isShared: isFirebaseConfigured,
       setWeekLabel,
       navigateWeek,
@@ -999,6 +1056,8 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
       toast,
       isGenerating,
       isLoaded,
+      loadFailed,
+      retryLoad,
       setWeekLabel,
       navigateWeek,
       goToCurrentWeek,

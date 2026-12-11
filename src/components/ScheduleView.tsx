@@ -4,6 +4,7 @@ import { assigneeLabel, isAssigned, isSlotCovered, instanceStatus, toMinutes } f
 import { DAY_NAMES } from '../types';
 import type { ShiftInstance } from '../types';
 import AvailabilityGrid from './AvailabilityGrid';
+import UnassignedAvailability from './UnassignedAvailability';
 import { dateForDayIndex, formatDDMM, yearOfWeek } from '../dateUtils';
 
 export default function ScheduleView() {
@@ -136,6 +137,8 @@ export default function ScheduleView() {
           🗑 נקה סידור לגמרי
         </button>
       </div>
+
+      <UnassignedAvailability />
 
       <AvailabilityGrid />
     </>

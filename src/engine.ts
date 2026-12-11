@@ -97,7 +97,7 @@ export function makeInstance(
  * (which ends before the weekend reinforcement window starts), gets a second slot from the start
  * so the manager never has to remember to click "+ הוסף עובד שני" for the weekend.
  */
-export function buildTemplateInstances(shiftTypes: ShiftType[]): ShiftInstance[] {
+export function buildTemplateInstances(shiftTypes: ShiftType[], weekendReinforcement = true): ShiftInstance[] {
   const FRIDAY = 5;
   const SATURDAY = 6;
   const list: ShiftInstance[] = [];
@@ -111,6 +111,7 @@ export function buildTemplateInstances(shiftTypes: ShiftType[]): ShiftInstance[]
       // max-3-nights/max-2-consecutive rule - left far more of the week structurally unfillable
       // than intended. Morning/afternoon/other categories still get reinforced on the weekend.
       const needsWeekendReinforcement =
+        weekendReinforcement &&
         st.category !== 'night' && (d === SATURDAY || (d === FRIDAY && st.category !== 'morning'));
       if (needsWeekendReinforcement) {
         // the second person on a shared shift comes an hour later (and leaves an hour later) than
@@ -127,6 +128,34 @@ export function buildTemplateInstances(shiftTypes: ShiftType[]): ShiftInstance[]
 /* ---------------------------------------------------------------------- */
 /*  assignee helpers (regular employee OR one-off "מתגבר" reinforcement)  */
 /* ---------------------------------------------------------------------- */
+
+/**
+ * For sites that need several workers on every shift: makes sure each shift type has at least
+ * `staffPerShift` slots on every day, adding empty slots with the shift type's regular hours where
+ * there are fewer. Existing slots (and whoever is in them) are kept as they are.
+ */
+export function ensureMinStaffPerShift(
+  instances: ShiftInstance[],
+  shiftTypes: ShiftType[],
+  staffPerShift: number
+): ShiftInstance[] {
+  if (staffPerShift <= 1) return instances;
+  const result = [...instances];
+  for (let d = 0; d < 7; d++) {
+    for (const st of shiftTypes) {
+      const count = instances.filter((i) => i.day === d && i.shiftTypeId === st.id).length;
+      for (let k = count; k < staffPerShift; k++) result.push(makeInstance(d, st));
+    }
+  }
+  // same array back when nothing was missing, so callers can cheaply tell whether anything changed
+  return result.length === instances.length ? instances : result;
+}
+
+/** two slots of the same shift on the same day with the same hours: positions for two different
+ *  people, so one being filled never makes the other one redundant */
+function isTwinSlot(a: ShiftInstance, b: ShiftInstance): boolean {
+  return a.day === b.day && a.shiftTypeId === b.shiftTypeId && a.start === b.start && a.end === b.end;
+}
 
 export function isAssigned(inst: ShiftInstance): boolean {
   return !!(inst.employeeId || inst.tempWorkerName);
@@ -542,7 +571,7 @@ export function findCoveringLongShift(instances: ShiftInstance[], target: ShiftI
   if (target.employeeId || target.tempWorkerName) return null;
   const targetRange = shiftAbsRange(target.day, target.start, target.end);
   const candidates = instances.filter(
-    (i) => i.id !== target.id && (i.employeeId || i.tempWorkerName) && i.durationHours >= 11.5
+    (i) => i.id !== target.id && !isTwinSlot(i, target) && (i.employeeId || i.tempWorkerName) && i.durationHours >= 11.5
   );
   for (const c of candidates) {
     const cRange = shiftAbsRange(c.day, c.start, c.end);
@@ -563,7 +592,7 @@ export function isSlotFullyCoveredByUnion(instances: ShiftInstance[], target: Sh
   if (target.employeeId || target.tempWorkerName) return false;
   const targetRange = shiftAbsRange(target.day, target.start, target.end);
   const others = instances
-    .filter((i) => i.id !== target.id && (i.employeeId || i.tempWorkerName))
+    .filter((i) => i.id !== target.id && !isTwinSlot(i, target) && (i.employeeId || i.tempWorkerName))
     .map((i) => shiftAbsRange(i.day, i.start, i.end))
     .filter((r) => r[1] > targetRange[0] && r[0] < targetRange[1]) // only ranges overlapping the target at all
     .sort((a, b) => a[0] - b[0]);

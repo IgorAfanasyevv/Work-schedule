@@ -6,7 +6,7 @@ import { dateForDayIndex, formatDDMM } from '../dateUtils';
 
 type CellView = { kind: 'dayOff'; label: string } | { kind: 'available'; label: string };
 
-function cellView(e: Employee, day: number, week: string, allCategories: Category[]): CellView {
+export function cellView(e: Employee, day: number, week: string, allCategories: Category[]): CellView {
   // only blocks tagged for THIS week (or untagged/standing ones from the "עובדים" tab) count here —
   // a block saved while looking at a different week stays inert and invisible on this one
   const thisWeekBlocks = e.blocks.filter((b) => !b.weekStartDate || b.weekStartDate === week);
