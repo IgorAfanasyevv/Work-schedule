@@ -4,6 +4,10 @@ export interface SiteConfig {
   /** how many workers every shift needs at this site (default 1). When generating the schedule,
    *  each shift that has fewer slots than this gets extra slots with the same hours. */
   staffPerShift?: number;
+  /** how many workers each shift CATEGORY (morning / afternoon / night) needs per day - several
+   *  shift types of one category count together (לילה + לילה קנה 2 = 2 at night).
+   *  Default: DEFAULT_STAFF_PER_CATEGORY (2), like in the field. */
+  staffPerCategory?: number;
 }
 
 /**

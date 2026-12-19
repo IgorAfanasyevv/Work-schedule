@@ -1,5 +1,5 @@
 import type { AppState, Employee, ShiftType } from './types';
-import { buildTemplateInstances, uid } from './engine';
+import { buildTemplateInstances, durationHours, uid } from './engine';
 import { mostRecentSundayISO } from './dateUtils';
 import { doc, getDoc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isFirebaseConfigured, STATE_COLLECTION } from './firebaseClient';
@@ -11,7 +11,8 @@ export function defaultShiftTypes(): ShiftType[] {
     { id: 'morning', name: 'בוקר', start: '05:45', end: '14:00', category: 'morning' },
     { id: 'afternoon', name: 'צהריים', start: '13:45', end: '22:00', category: 'afternoon' },
     { id: 'night', name: 'לילה', start: '21:45', end: '06:00', category: 'night' },
-    { id: 'night2', name: 'לילה קנה 2', start: '23:00', end: '07:00', category: 'night' },
+    // the second night position works the same hours as the first one
+    { id: 'night2', name: 'לילה קנה 2', start: '21:45', end: '06:00', category: 'night' },
   ];
 }
 
@@ -34,7 +35,8 @@ export function defaultState(): AppState {
     weekStartDate,
     shiftTypes,
     employees,
-    weeks: { [weekStartDate]: buildTemplateInstances(shiftTypes) },
+    // no weekend-only extra slots: every day gets 2 workers per shift when the week is seeded
+    weeks: { [weekStartDate]: buildTemplateInstances(shiftTypes, false) },
     auditLog: [],
   };
 }
@@ -52,7 +54,42 @@ function withMigrations(raw: AppState & { instances?: unknown }): AppState {
     weeks = { [weekStartDate]: legacyInstances };
   }
   const { instances: _drop, ...rest } = raw;
-  return { ...rest, weekStartDate, weeks };
+  return migrateNight2Hours({ ...rest, weekStartDate, weeks });
+}
+
+const OLD_NIGHT2 = { start: '23:00', end: '07:00' };
+
+/**
+ * "לילה קנה 2" used to be 23:00–07:00 (an hour after the first night). It's the second person on
+ * the same night shift, so it now works the same hours as "לילה". Only touches a night2 that still
+ * has exactly the old default hours (a site that set its own hours keeps them), and only the
+ * current and future weeks - past weeks stay as they actually happened.
+ */
+function migrateNight2Hours(s: AppState): AppState {
+  const night = s.shiftTypes.find((st) => st.id === 'night');
+  const night2 = s.shiftTypes.find((st) => st.id === 'night2');
+  if (!night || !night2 || night2.start !== OLD_NIGHT2.start || night2.end !== OLD_NIGHT2.end) return s;
+  const { start, end } = night;
+  const thisWeek = mostRecentSundayISO();
+  const isOld = (a: string, b: string) => a === OLD_NIGHT2.start && b === OLD_NIGHT2.end;
+  const weeks: AppState['weeks'] = {};
+  for (const [wk, insts] of Object.entries(s.weeks)) {
+    weeks[wk] =
+      wk < thisWeek
+        ? insts
+        : insts.map((i) => {
+            if (i.shiftTypeId !== 'night2') return i;
+            if (i.twelveHour && isOld(i.twelveHour.originalStart, i.twelveHour.originalEnd))
+              return { ...i, twelveHour: { ...i.twelveHour, originalStart: start, originalEnd: end } };
+            if (!i.twelveHour && isOld(i.start, i.end)) return { ...i, start, end, durationHours: durationHours(start, end) };
+            return i;
+          });
+  }
+  return {
+    ...s,
+    shiftTypes: s.shiftTypes.map((st) => (st.id === 'night2' ? { ...st, start, end } : st)),
+    weeks,
+  };
 }
 
 /* ------------------------------------------------------------------ */

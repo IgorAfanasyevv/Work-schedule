@@ -1,4 +1,5 @@
 import type {
+  Category,
   Employee,
   ShiftInstance,
   ShiftType,
@@ -105,7 +106,7 @@ export function buildTemplateInstances(shiftTypes: ShiftType[], weekendReinforce
     shiftTypes.forEach((st) => {
       list.push(makeInstance(d, st));
       // NOTE: 'night' is deliberately excluded here. Every day already has TWO separate night-type
-      // shift definitions (e.g. 21:45–06:00 and 23:00–07:00), each needing its own person - that's
+      // shift definitions (לילה + לילה קנה 2, same hours), each needing its own person - that's
       // already "2 people covering the night" without any doubling. Doubling night on top of that
       // demanded 4 different people for Friday/Saturday nights alone, which - combined with the
       // max-3-nights/max-2-consecutive rule - left far more of the week structurally unfillable
@@ -114,11 +115,8 @@ export function buildTemplateInstances(shiftTypes: ShiftType[], weekendReinforce
         weekendReinforcement &&
         st.category !== 'night' && (d === SATURDAY || (d === FRIDAY && st.category !== 'morning'));
       if (needsWeekendReinforcement) {
-        // the second person on a shared shift comes an hour later (and leaves an hour later) than
-        // the first, rather than clocking in at the exact same time - e.g. 13:45–22:00 + 15:00–23:00
-        list.push(
-          makeInstance(d, { ...st, start: addHoursToTime(st.start, 1), end: addHoursToTime(st.end, 1) })
-        );
+        // the second person works the same hours as the first (like קנה 2)
+        list.push(makeInstance(d, st));
       }
     });
   }
@@ -151,10 +149,38 @@ export function ensureMinStaffPerShift(
   return result.length === instances.length ? instances : result;
 }
 
-/** two slots of the same shift on the same day with the same hours: positions for two different
- *  people, so one being filled never makes the other one redundant */
-function isTwinSlot(a: ShiftInstance, b: ShiftInstance): boolean {
-  return a.day === b.day && a.shiftTypeId === b.shiftTypeId && a.start === b.start && a.end === b.end;
+/** default number of workers per shift (morning / afternoon / night), like in the field */
+export const DEFAULT_STAFF_PER_CATEGORY = 2;
+
+/** the category a slot belongs to in the regular template (a slot stretched to 12h may have been
+ *  re-categorized, e.g. an afternoon slot turned into a 17:45–06:00 night) */
+export function baseCategory(inst: ShiftInstance): Category {
+  return inst.twelveHour?.originalCategory ?? inst.category;
+}
+
+/**
+ * Makes sure every regular shift category (morning / afternoon / night) has at least `perCategory`
+ * slots on every day. Several shift types of the same category on one day count together - the
+ * default set already has two night types (לילה + לילה קנה 2), which IS the night's two people, so
+ * nothing is added there. Missing positions get another slot of the category's first shift type
+ * at its regular hours. 'other' (ad-hoc) shifts are left alone. Existing slots are kept as they are.
+ */
+export function ensureMinStaffPerCategory(
+  instances: ShiftInstance[],
+  shiftTypes: ShiftType[],
+  perCategory: number = DEFAULT_STAFF_PER_CATEGORY
+): ShiftInstance[] {
+  if (perCategory <= 1) return instances;
+  const result = [...instances];
+  const categories = Array.from(new Set(shiftTypes.map((st) => st.category))).filter((c) => c !== 'other');
+  for (let d = 0; d < 7; d++) {
+    for (const c of categories) {
+      const first = shiftTypes.find((st) => st.category === c)!;
+      const count = instances.filter((i) => i.day === d && baseCategory(i) === c).length;
+      for (let k = count; k < perCategory; k++) result.push(makeInstance(d, first));
+    }
+  }
+  return result.length === instances.length ? instances : result;
 }
 
 export function isAssigned(inst: ShiftInstance): boolean {
@@ -372,8 +398,9 @@ export function generateFullSchedule(
   weekStartDate: string,
   carryOverFromPreviousWeek: ShiftInstance[] = []
 ): ShiftInstance[] {
+  // 12h shifts from a previous run are not part of the template - start from regular hours again
   const instances: ShiftInstance[] = template.map((i) => ({
-    ...i,
+    ...resetAutoTwelveHour(i),
     employeeId: null,
     tempWorkerName: null,
     manual: false,
@@ -408,7 +435,8 @@ export function generateFullSchedule(
     remaining = remaining.filter((id) => id !== bestId);
   }
 
-  return instances;
+  // phase 2: only what's still empty gets closed with 12h shifts
+  return fillGapsWithTwelveHourShifts(instances, employees, weekStartDate, carryOverFromPreviousWeek);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -561,56 +589,240 @@ export function findTwelveHourChains(
 /*  decision explanation (section 32 of the spec)                         */
 /* ---------------------------------------------------------------------- */
 
+const LONG_SHIFT_HOURS = 11.5;
+/** handover slack: a covering shift may start/end up to this many minutes inside the slot's
+ *  window (e.g. a 05:45 morning slot vs a 06:00–18:00 12h shift) */
+const HANDOVER_TOLERANCE_MIN = 30;
+
 /**
- * If a slot is unassigned but someone else's long (12h+) shift that same day already spans this
- * slot's whole time window, the slot is effectively already covered - it shouldn't be flagged as
- * a gap that needs a person. Returns the covering instance, or null if this slot genuinely needs
- * someone.
+ * The two 12-hour shifts that were set up (by the generator) to cover this empty slot, or null if
+ * there is no such arrangement or it's no longer intact (one of them was unassigned, deleted or
+ * cut back to normal hours - then the slot is a real hole again).
  */
-export function findCoveringLongShift(instances: ShiftInstance[], target: ShiftInstance): ShiftInstance | null {
-  if (target.employeeId || target.tempWorkerName) return null;
-  const targetRange = shiftAbsRange(target.day, target.start, target.end);
-  const candidates = instances.filter(
-    (i) => i.id !== target.id && !isTwinSlot(i, target) && (i.employeeId || i.tempWorkerName) && i.durationHours >= 11.5
+export function explicitCoverage(instances: ShiftInstance[], target: ShiftInstance): ShiftInstance[] | null {
+  if (isAssigned(target) || !target.coveredBy?.length) return null;
+  const refs = target.coveredBy.map((id) => instances.find((i) => i.id === id));
+  if (refs.some((r) => !r || !isAssigned(r) || r.durationHours < LONG_SHIFT_HOURS)) return null;
+  return refs as ShiftInstance[];
+}
+
+/** smallest number of the given ranges running at the same time anywhere inside [s, e) */
+function minConcurrency(ranges: [number, number][], s: number, e: number): number {
+  if (e <= s) return 0;
+  const points = new Set<number>([s]);
+  ranges.forEach(([a, b]) => {
+    if (a > s && a < e) points.add(a);
+    if (b > s && b < e) points.add(b);
+  });
+  let min = Infinity;
+  points.forEach((p) => {
+    min = Math.min(min, ranges.filter(([a, b]) => a <= p && p < b).length);
+  });
+  return min === Infinity ? 0 : min;
+}
+
+/**
+ * Covered by long shifts set up by hand (e.g. a manager created 06:00–18:00 + 18:00–06:00): counts
+ * how many people on long shifts are present throughout the slot's whole window, and lets that
+ * many of the day's empty slots in this category count as covered - so one 12h pair can never
+ * make TWO empty slots look covered. Only long (12h) shifts count: two regular 8h shifts that
+ * happen to span a slot (e.g. night + next morning around an empty "night 2") are two different
+ * positions, not coverage for a third.
+ */
+function isCoveredByManualLongShifts(instances: ShiftInstance[], target: ShiftInstance): boolean {
+  // long shifts already committed to covering a specific slot can't cover another one too
+  const spent = new Set(instances.flatMap((i) => i.coveredBy ?? []));
+  const cat = baseCategory(target);
+  const [s, e] = shiftAbsRange(target.day, target.start, target.end);
+  const ranges = instances
+    .filter(
+      (i) =>
+        isAssigned(i) &&
+        i.durationHours >= LONG_SHIFT_HOURS &&
+        !spent.has(i.id) &&
+        // a slot of this very row (same day + shift type) is its own position, not coverage
+        !(i.day === target.day && i.shiftTypeId === target.shiftTypeId)
+    )
+    .map((i) => shiftAbsRange(i.day, i.start, i.end));
+  const capacity = minConcurrency(ranges, s + HANDOVER_TOLERANCE_MIN, e - HANDOVER_TOLERANCE_MIN);
+  if (capacity === 0) return false;
+  const group = instances.filter(
+    (i) => i.day === target.day && baseCategory(i) === cat && !isAssigned(i) && !explicitCoverage(instances, i)
   );
-  for (const c of candidates) {
-    const cRange = shiftAbsRange(c.day, c.start, c.end);
-    if (cRange[0] <= targetRange[0] && cRange[1] >= targetRange[1]) return c;
-  }
-  return null;
+  return group.findIndex((i) => i.id === target.id) < capacity;
+}
+
+/** true if this empty slot is not a hole: other people's 12h shifts that day already cover it */
+export function isSlotCovered(instances: ShiftInstance[], target: ShiftInstance): boolean {
+  if (isAssigned(target)) return false;
+  return !!explicitCoverage(instances, target) || isCoveredByManualLongShifts(instances, target);
+}
+
+/* ---------------------------------------------------------------------- */
+/*  12-hour gap filling (generator phase 2)                               */
+/*                                                                        */
+/*  12h shifts are NOT part of the regular template. After the normal     */
+/*  8h assignment, every slot still left empty is closed - if possible -  */
+/*  by stretching two people already working that day into 12h shifts:    */
+/*  one 05:45–18:00 and one 17:45–06:00 (15 min early, like every shift). */
+/*  Both positions of a shift (קנה 1 / קנה 2) are treated exactly alike.  */
+/*    • empty afternoon → morning worker → day-12, night worker → night-12 */
+/*    • empty morning   → afternoon worker → day-12, night worker → night-12 */
+/*    • empty night     → morning worker → day-12, afternoon worker → night-12 */
+/*  Each of them must have submitted availability for every shift their   */
+/*  12h window spans (e.g. the night-12 person must be available for both */
+/*  afternoon and night that day) and must still meet all rest / night /  */
+/*  quota rules with the longer hours.                                    */
+/* ---------------------------------------------------------------------- */
+
+type RegularCategory = 'morning' | 'afternoon' | 'night';
+
+const TWELVE_HOUR_SOURCES: Record<RegularCategory, { day: RegularCategory; night: RegularCategory }> = {
+  afternoon: { day: 'morning', night: 'night' },
+  morning: { day: 'afternoon', night: 'night' },
+  night: { day: 'morning', night: 'afternoon' },
+};
+
+function isRegularCategory(c: Category): c is RegularCategory {
+  return c === 'morning' || c === 'afternoon' || c === 'night';
+}
+
+function originalRange(i: ShiftInstance): [number, number] {
+  return shiftAbsRange(i.day, i.twelveHour?.originalStart ?? i.start, i.twelveHour?.originalEnd ?? i.end);
 }
 
 /**
- * Same idea as findCoveringLongShift, but for the case where no SINGLE shift covers the target -
- * two (or more) assigned shifts together might still fully span it, e.g. someone working
- * 06:00–18:00 and someone else 18:00–06:00 jointly cover the entire day, leaving a normal
- * afternoon-type slot (13:45–22:00) fully redundant even though neither 12h shift alone contains
- * it. Merges all assigned same-relevant-day intervals and checks whether their union fully
- * contains the target's time range.
+ * The two 12h windows, following the same convention as the regular shifts: you arrive 15 minutes
+ * before the handover (like 05:45 for a 06:00 morning). With the default shift types:
+ *   day-12   = 05:45–18:00   (regular morning start → regular night end + 12h)
+ *   night-12 = 17:45–06:00   (regular morning start + 12h → regular night end)
+ * Derived from the site's own morning start / night end, so a site with other hours gets matching
+ * 12h shifts. null if the site has no regular morning or night shift.
  */
-export function isSlotFullyCoveredByUnion(instances: ShiftInstance[], target: ShiftInstance): boolean {
-  if (target.employeeId || target.tempWorkerName) return false;
-  const targetRange = shiftAbsRange(target.day, target.start, target.end);
-  const others = instances
-    .filter((i) => i.id !== target.id && !isTwinSlot(i, target) && (i.employeeId || i.tempWorkerName))
-    .map((i) => shiftAbsRange(i.day, i.start, i.end))
-    .filter((r) => r[1] > targetRange[0] && r[0] < targetRange[1]) // only ranges overlapping the target at all
-    .sort((a, b) => a[0] - b[0]);
-  if (others.length === 0) return false;
-
-  let covered = targetRange[0];
-  for (const [s, e] of others) {
-    if (s > covered) return false; // a gap - not fully covered
-    covered = Math.max(covered, e);
-    if (covered >= targetRange[1]) return true;
-  }
-  return covered >= targetRange[1];
+function twelveHourWindows(
+  instances: ShiftInstance[]
+): { day: { start: string; end: string }; night: { start: string; end: string } } | null {
+  const byMinutes = (a: string, b: string) => toMinutes(a) - toMinutes(b);
+  const morningStarts = instances.filter((i) => baseCategory(i) === 'morning').map((i) => i.twelveHour?.originalStart ?? i.start);
+  const nightEnds = instances.filter((i) => baseCategory(i) === 'night').map((i) => i.twelveHour?.originalEnd ?? i.end);
+  if (!morningStarts.length || !nightEnds.length) return null;
+  const arrive = morningStarts.sort(byMinutes)[0]; // 05:45
+  const handover = nightEnds.sort(byMinutes)[0]; // 06:00
+  return {
+    day: { start: arrive, end: addHoursToTime(handover, 12) },
+    night: { start: addHoursToTime(arrive, 12), end: handover },
+  };
 }
 
-/** true if this slot is genuinely redundant - either one long shift or several assigned shifts
- *  together already span its entire time window that day */
-export function isSlotCovered(instances: ShiftInstance[], target: ShiftInstance): boolean {
-  return !!findCoveringLongShift(instances, target) || isSlotFullyCoveredByUnion(instances, target);
+/** the employee has availability for every regular shift that a 12h window on `day` spans -
+ *  i.e. for each spanned category, at least one of that day's shift types isn't blocked */
+function availableForWindow(
+  employee: Employee,
+  day: number,
+  start: string,
+  end: string,
+  instances: ShiftInstance[],
+  weekStartDate: string
+): boolean {
+  const win = shiftAbsRange(day, start, end);
+  const dayInsts = instances.filter((i) => i.day === day);
+  const spanned = new Set<Category>();
+  dayInsts.forEach((i) => {
+    const r = originalRange(i);
+    const overlapMin = Math.min(r[1], win[1]) - Math.max(r[0], win[0]);
+    if (overlapMin >= 60) spanned.add(baseCategory(i));
+  });
+  for (const c of spanned) {
+    const ofCat = dayInsts.filter((i) => baseCategory(i) === c);
+    const allBlocked = ofCat.every((i) => isBlocked(employee, { ...i, category: c }, weekStartDate));
+    if (allBlocked) return false;
+  }
+  return true;
+}
+
+function stretchTo12(inst: ShiftInstance, start: string, end: string, category: Category, coversId: string): ShiftInstance {
+  return {
+    ...inst,
+    start,
+    end,
+    category,
+    durationHours: durationHours(start, end),
+    twelveHour: {
+      originalStart: inst.twelveHour?.originalStart ?? inst.start,
+      originalEnd: inst.twelveHour?.originalEnd ?? inst.end,
+      originalCategory: baseCategory(inst),
+      coversInstanceId: coversId,
+    },
+  };
+}
+
+/** puts a generator-made 12h shift back to its regular hours and drops any 12h-coverage marks
+ *  (fields are removed, not set to undefined - Firestore rejects undefined values) */
+export function resetAutoTwelveHour(inst: ShiftInstance): ShiftInstance {
+  const { twelveHour, coveredBy, ...rest } = inst;
+  if (!twelveHour) return coveredBy ? rest : inst;
+  return {
+    ...rest,
+    start: twelveHour.originalStart,
+    end: twelveHour.originalEnd,
+    category: twelveHour.originalCategory,
+    durationHours: durationHours(twelveHour.originalStart, twelveHour.originalEnd),
+  };
+}
+
+export function fillGapsWithTwelveHourShifts(
+  input: ShiftInstance[],
+  employees: Employee[],
+  weekStartDate: string,
+  carryOverFromPreviousWeek: ShiftInstance[] = []
+): ShiftInstance[] {
+  let work = input.map((i) => ({ ...i }));
+  const windows = twelveHourWindows(work);
+  if (!windows) return work;
+  const { day: dayWin, night: nightWin } = windows;
+
+  const gapIds = work
+    .filter((i) => isRegularCategory(i.category) && !isAssigned(i) && !i.twelveHour && !isSlotCovered(work, i))
+    .sort((a, b) => a.day - b.day || toMinutes(a.start) - toMinutes(b.start))
+    .map((i) => i.id);
+
+  const twelveCount = (empId: string) => work.filter((i) => i.employeeId === empId && i.twelveHour).length;
+
+  for (const gapId of gapIds) {
+    const gap = work.find((i) => i.id === gapId)!;
+    if (isAssigned(gap) || isSlotCovered(work, gap)) continue;
+    const sources = TWELVE_HOUR_SOURCES[gap.category as RegularCategory];
+    const candidatesOf = (c: RegularCategory) =>
+      work.filter((i) => i.day === gap.day && i.employeeId && !i.twelveHour && baseCategory(i) === c);
+
+    const options: { item: [ShiftInstance, ShiftInstance]; score: number }[] = [];
+    for (const D of candidatesOf(sources.day)) {
+      const eD = employees.find((e) => e.id === D.employeeId);
+      if (!eD || !availableForWindow(eD, gap.day, dayWin.start, dayWin.end, work, weekStartDate)) continue;
+      for (const N of candidatesOf(sources.night)) {
+        if (N.employeeId === D.employeeId) continue;
+        const eN = employees.find((e) => e.id === N.employeeId);
+        if (!eN || !availableForWindow(eN, gap.day, nightWin.start, nightWin.end, work, weekStartDate)) continue;
+
+        const extD = stretchTo12(D, dayWin.start, dayWin.end, D.category, gap.id);
+        const extN = stretchTo12(N, nightWin.start, nightWin.end, 'night', gap.id);
+        const trial = work.map((i) => (i.id === D.id ? extD : i.id === N.id ? extN : i));
+        // same hard rules as any other assignment (rest gaps, max 3 nights, no 3 nights in a row,
+        // one shift per day, blocks), checked with the longer hours
+        if (!getEligibility(eD, extD, trial, weekStartDate, null, 'maxShifts', carryOverFromPreviousWeek).eligible) continue;
+        if (!getEligibility(eN, extN, trial, weekStartDate, null, 'maxShifts', carryOverFromPreviousWeek).eligible) continue;
+        // spread 12h shifts across people
+        options.push({ item: [extD, extN], score: twelveCount(eD.id) + twelveCount(eN.id) });
+      }
+    }
+    if (!options.length) continue;
+
+    const [extD, extN] = pickAmongBest(options);
+    work = work.map((i) =>
+      i.id === extD.id ? extD : i.id === extN.id ? extN : i.id === gap.id ? { ...i, coveredBy: [extD.id, extN.id] } : i
+    );
+  }
+  return work;
 }
 
 export function explain(

@@ -1,6 +1,6 @@
 import React from 'react';
 import { useScheduler } from '../SchedulerContext';
-import { assigneeLabel, isAssigned, isSlotCovered, instanceStatus, toMinutes } from '../engine';
+import { assigneeLabel, explicitCoverage, isAssigned, isSlotCovered, instanceStatus, toMinutes } from '../engine';
 import { DAY_NAMES } from '../types';
 import type { ShiftInstance } from '../types';
 import AvailabilityGrid from './AvailabilityGrid';
@@ -187,11 +187,23 @@ function ShiftCell({ inst, showDelete, slotLabel }: { inst: ShiftInstance; showD
         </span>
         {slotLabel && <span className="mini-badge b-violet-tint">{slotLabel}</span>}
         {inst.durationHours >= 11.5 && (
-          <span className="mini-badge b-amber-tint" title="משמרת של 12 שעות">
+          <span
+            className="mini-badge b-amber-tint"
+            title={
+              inst.twelveHour
+                ? `הוארכה ל-12 שעות (במקום ${inst.twelveHour.originalStart}–${inst.twelveHour.originalEnd}) כדי לסגור חוסר באותו יום`
+                : 'משמרת של 12 שעות'
+            }
+          >
             12ש
           </span>
         )}
       </div>
+      {inst.twelveHour && (
+        <div className="twelve-note">
+          במקום <span className="time-digits">{inst.twelveHour.originalStart}–{inst.twelveHour.originalEnd}</span>
+        </div>
+      )}
       {label ? (
         <div className="who">
           {label}
@@ -239,19 +251,10 @@ function ShiftCell({ inst, showDelete, slotLabel }: { inst: ShiftInstance; showD
 function DaySlotCell({ day, stId, instances }: { day: number; stId: string; instances: ShiftInstance[] }) {
   const { duplicateInstance } = useScheduler();
   const allMatches = instances.filter((i) => i.day === day && i.shiftTypeId === stId);
-  // hide any slot that's unassigned AND already redundant (fully covered - alone or jointly with
-  // other assigned shifts that day) instead of showing it as an empty "not staffed" card
+  // a slot that's empty but covered by 12h shifts that day is NOT a hole - it's shown as a
+  // "covered by 12h" tag (with who covers it) instead of a red "not staffed" card
   const matches = allMatches.filter((i) => isAssigned(i) || !isSlotCovered(instances, i));
-
-  if (allMatches.length > 0 && matches.length === 0) {
-    // every slot in this row is covered - by a long (12h+) shift elsewhere that day - mark it
-    // with a small "12" instead of leaving totally blank space with no explanation
-    return (
-      <div className="covered-tag" title="מכוסה על ידי משמרת ארוכה של 12 שעות באותו יום">
-        12
-      </div>
-    );
-  }
+  const covered = allMatches.filter((i) => !isAssigned(i) && isSlotCovered(instances, i));
 
   return (
     <div style={{ position: 'relative' }}>
@@ -263,10 +266,13 @@ function DaySlotCell({ day, stId, instances }: { day: number; stId: string; inst
           slotLabel={idx > 0 ? `קנה ${idx + 1}` : undefined}
         />
       ))}
+      {covered.map((inst) => (
+        <CoveredTag inst={inst} instances={instances} key={inst.id} />
+      ))}
       <button
         type="button"
         onClick={() => duplicateInstance(matches[0]?.id ?? allMatches[allMatches.length - 1]?.id)}
-        title="הוסף תא נוסף לאותה משמרת (לחגים/סופ״ש עם שני עובדים)"
+        title="הוסף תא נוסף לאותה משמרת (לחגים/אירועים שדורשים עובד נוסף)"
         disabled={matches.length === 0}
         style={{
           width: '100%',
@@ -280,8 +286,25 @@ function DaySlotCell({ day, stId, instances }: { day: number; stId: string; inst
           opacity: matches.length === 0 ? 0.4 : 1,
         }}
       >
-        + הוסף עובד שני
+        + הוסף עובד נוסף
       </button>
+    </div>
+  );
+}
+
+/** an empty slot that's deliberately covered by 12-hour shifts that day */
+function CoveredTag({ inst, instances }: { inst: ShiftInstance; instances: ShiftInstance[] }) {
+  const { state } = useScheduler();
+  const by = explicitCoverage(instances, inst);
+  const who = by?.map((c) => `${assigneeLabel(c, state.employees)} ${c.start}–${c.end}`).join(' + ');
+  return (
+    <div
+      className="covered-tag"
+      style={{ marginBottom: 3 }}
+      title={who ? `לא חור: מכוסה ע"י משמרות 12 שעות — ${who}` : 'מכוסה על ידי משמרות ארוכות של 12 שעות באותו יום'}
+    >
+      12ש · מכוסה
+      {by && <div className="covered-by">{by.map((c) => assigneeLabel(c, state.employees)).join(' + ')}</div>}
     </div>
   );
 }

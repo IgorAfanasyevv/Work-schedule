@@ -52,6 +52,26 @@ export interface ShiftInstance {
   tempWorkerName: string | null;
   manual: boolean;
   exception: boolean;
+  /**
+   * Set only when the automatic generator stretched this slot into a 12-hour shift to close a gap
+   * elsewhere that day (12h shifts are never part of the regular template). Keeps the slot's
+   * original hours so the next generation / "clear" can put it back.
+   */
+  twelveHour?: TwelveHourInfo;
+  /**
+   * Set on an EMPTY slot that is deliberately left empty because two other slots that day were
+   * stretched to 12 hours to cover it (ids of those two instances). While both are still staffed
+   * 12h shifts, this slot counts as covered, not as a hole.
+   */
+  coveredBy?: string[];
+}
+
+export interface TwelveHourInfo {
+  originalStart: string;
+  originalEnd: string;
+  originalCategory: Category;
+  /** the empty slot this 12h shift exists to cover */
+  coversInstanceId: string;
 }
 
 export interface AuditEntry {

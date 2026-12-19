@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { useScheduler } from '../SchedulerContext';
 import { instanceStatus } from '../engine';
 import { DAY_NAMES } from '../types';
+import type { ShiftInstance } from '../types';
 
 export default function MyShifts() {
   const { state, instances, selectedEmployeeId, setSelectedEmployeeId } = useScheduler();
@@ -15,6 +16,7 @@ export default function MyShifts() {
   const mine = e ? instances.filter((i) => i.employeeId === e.id).sort((a, b) => a.day - b.day) : [];
   const nights = mine.filter((i) => i.category === 'night').length;
   const weekends = mine.filter((i) => i.day === 5 || i.day === 6).length;
+  const coveredName = (i: ShiftInstance) => instances.find((x) => x.id === i.twelveHour?.coversInstanceId)?.name ?? '';
 
   return (
     <>
@@ -71,10 +73,20 @@ export default function MyShifts() {
                     <div className="meta">
                       {i.start}–{i.end} {i.category === 'night' ? '· 🌙 לילה' : ''}
                     </div>
+                    {i.durationHours >= 11.5 && (
+                      <div className="meta" style={{ color: 'var(--amber)', fontWeight: 700 }}>
+                        ⏱ משמרת 12 שעות
+                        {i.twelveHour &&
+                          ` (במקום ${i.twelveHour.originalStart}–${i.twelveHour.originalEnd}) — לסגירת חוסר במשמרת ${coveredName(i)}`}
+                      </div>
+                    )}
                   </div>
-                  <span className={`badge b-${instanceStatus(i) === 'manual' ? 'blue' : 'green'}`}>
-                    {instanceStatus(i) === 'manual' ? 'שונה ידנית' : 'מאושרת'}
-                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {i.durationHours >= 11.5 && <span className="badge b-amber">12 שעות</span>}
+                    <span className={`badge b-${instanceStatus(i) === 'manual' ? 'blue' : 'green'}`}>
+                      {instanceStatus(i) === 'manual' ? 'שונה ידנית' : 'מאושרת'}
+                    </span>
+                  </div>
                 </div>
               ))
             )}

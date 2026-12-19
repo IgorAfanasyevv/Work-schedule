@@ -10,10 +10,11 @@ import type {
 import type { TwelveHourChainOption } from './engine';
 import { REASON_LABELS, DAY_NAMES } from './types';
 import {
-  addHoursToTime,
   assigneeLabel,
   buildCarryOverFromPreviousWeek,
   durationHours,
+  DEFAULT_STAFF_PER_CATEGORY,
+  ensureMinStaffPerCategory,
   ensureMinStaffPerShift,
   findReplacements,
   findTwelveHourChains,
@@ -21,6 +22,7 @@ import {
   getEligibility,
   makeInstance,
   needsAttention,
+  resetAutoTwelveHour,
   uid,
 } from './engine';
 import { defaultState, loadState, saveState, subscribeRemoteState, flushPendingSaves } from './state';
@@ -34,13 +36,30 @@ import { SITES, DEFAULT_SITE_ID, CURRENT_SITE_STORAGE_KEY } from './sites';
  * that this week shows an empty slot for each of them from the start, so they're visible in the
  * table and filled by the generator under the same rules/preferences as any other slot.
  */
+function siteStaffing(siteId: string) {
+  const site = SITES.find((x) => x.id === siteId);
+  return {
+    staffPerShift: site?.staffPerShift ?? 1,
+    staffPerCategory: site?.staffPerCategory ?? DEFAULT_STAFF_PER_CATEGORY,
+  };
+}
+
+/** adds the missing positions so every shift has its required number of workers */
+function withRequiredStaff(instances: ShiftInstance[], shiftTypes: ShiftType[], siteId: string): ShiftInstance[] {
+  const { staffPerShift, staffPerCategory } = siteStaffing(siteId);
+  return ensureMinStaffPerCategory(ensureMinStaffPerShift(instances, shiftTypes, staffPerShift), shiftTypes, staffPerCategory);
+}
+
 function seedWeekForSite(s: AppState, weekStartDate: string, siteId: string): AppState {
-  const staffPerShift = SITES.find((x) => x.id === siteId)?.staffPerShift ?? 1;
-  // such sites already have every shift doubled at its regular hours - no extra weekend slot that
+  const { staffPerShift, staffPerCategory } = siteStaffing(siteId);
+  const isNewWeek = !s.weeks[weekStartDate];
+  // with 2+ workers per shift every day is already staffed that way - no extra weekend slot that
   // starts an hour later
-  const seeded = ensureWeekSeeded(s, weekStartDate, staffPerShift <= 1);
+  const seeded = ensureWeekSeeded(s, weekStartDate, staffPerShift <= 1 && staffPerCategory <= 1);
+  // past weeks are history: don't add empty positions to them after the fact
+  if (!isNewWeek && weekStartDate < mostRecentSundayISO()) return seeded;
   const week = seeded.weeks[weekStartDate];
-  const staffed = ensureMinStaffPerShift(week, seeded.shiftTypes, staffPerShift);
+  const staffed = withRequiredStaff(week, seeded.shiftTypes, siteId);
   return staffed === week ? seeded : { ...seeded, weeks: { ...seeded.weeks, [weekStartDate]: staffed } };
 }
 
@@ -301,18 +320,28 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
     // deferred so React can paint the "generating..." state before the (synchronous) computation runs
     setTimeout(() => {
       setState((s) => {
-        // sites that need several workers per shift (e.g. שר החוץ: 2) get the missing slots added first
-        const staffPerShift = SITES.find((x) => x.id === siteIdRef.current)?.staffPerShift ?? 1;
-        const template = ensureMinStaffPerShift(currentInstances(s), s.shiftTypes, staffPerShift);
+        // missing positions (default: 2 workers per shift) get added first
+        const template = withRequiredStaff(currentInstances(s), s.shiftTypes, siteIdRef.current);
         const generated = generateFullSchedule(s.employees, template, s.weekStartDate, carryOverFromPreviousWeek);
         const unfilled = generated.filter((i) => needsAttention(generated, i)).length;
+        const twelveLines = generated
+          .filter((i) => i.coveredBy?.length)
+          .map((gap) => {
+            const [a, b] = gap.coveredBy!.map((id) => generated.find((x) => x.id === id)!);
+            return `${DAY_NAMES[gap.day]}: חוסר ב${gap.name} (${gap.start}–${gap.end}) נסגר ע"י ${empName2(s, a.employeeId)} ${a.start}–${a.end} + ${empName2(s, b.employeeId)} ${b.start}–${b.end} (12 שעות)`;
+          });
         const text =
-          unfilled > 0
+          (unfilled > 0
             ? `נוצר סידור מלא עבור ${s.weekLabel} — אך ${unfilled} משמרות נשארו לא מאוישות (אין עובד זמין/מתאים).`
-            : `נוצר סידור מלא אוטומטית עבור ${s.weekLabel}. כל המשמרות מאוישות.`;
+            : `נוצר סידור מלא אוטומטית עבור ${s.weekLabel}. כל המשמרות מאוישות.`) +
+          (twelveLines.length ? `\n${twelveLines.join('\n')}` : '');
         const next = withAudit(withCurrentInstances(s, generated), text);
         saveState(next, siteIdRef.current);
-        toast(unfilled > 0 ? `הסידור נוצר — ${unfilled} משמרות נשארו ללא איוש ⚠️` : 'הסידור המלא נוצר בהצלחה — כל המשמרות מאוישות ✓');
+        const twelveNote = twelveLines.length ? ` · ${twelveLines.length} חוסרים נסגרו במשמרות 12 שעות` : '';
+        toast(
+          (unfilled > 0 ? `הסידור נוצר — ${unfilled} משמרות נשארו ללא איוש ⚠️` : 'הסידור המלא נוצר בהצלחה — כל המשמרות מאוישות ✓') +
+            twelveNote
+        );
         return next;
       });
       setIsGenerating(false);
@@ -404,7 +433,7 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
   const clearSchedule = useCallback(() => {
     setState((s) => {
       const instances = currentInstances(s).map((i) => ({
-        ...i,
+        ...resetAutoTwelveHour(i),
         employeeId: null,
         tempWorkerName: null,
         manual: false,
@@ -847,10 +876,8 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
       setState((s) => {
         const source = currentInstances(s).find((i) => i.id === instanceId);
         if (!source) return s;
-        // the second person comes an hour later (and leaves an hour later) than the first, not at
-        // the exact same time - e.g. 13:45–22:00 + 15:00–23:00
-        const start = addHoursToTime(source.start, 1);
-        const end = addHoursToTime(source.end, 1);
+        // the extra person works the same hours as the first one (like קנה 2)
+        const { start, end } = source;
         const clone: ShiftInstance = {
           ...source,
           id: uid(),
@@ -864,12 +891,12 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
         };
         const next = withAudit(
           withCurrentInstances(s, [...currentInstances(s), clone]),
-          `נוסף תא נוסף ל-${DAY_NAMES[source.day]} ${source.name} (${start}-${end}, שעה אחרי הראשון) - לשיבוץ עובד שני.`
+          `נוסף תא נוסף ל-${DAY_NAMES[source.day]} ${source.name} (${start}-${end}, באותן שעות) - לשיבוץ עובד נוסף.`
         );
         saveState(next, siteIdRef.current);
         return next;
       });
-      toast('נוסף מקום שני לאותה משמרת (שעה מאוחר יותר)');
+      toast('נוסף מקום נוסף לאותה משמרת (באותן שעות)');
     },
     [withAudit, toast]
   );
@@ -925,7 +952,7 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
         for (const [wk, insts] of Object.entries(s.weeks)) {
           weeks[wk] = insts.map((i) =>
             i.shiftTypeId === id
-              ? { ...i, name, start, end, category, durationHours: durationHoursSafe(start, end) }
+              ? { ...resetAutoTwelveHour(i), name, start, end, category, durationHours: durationHoursSafe(start, end) }
               : i
           );
         }
@@ -1092,6 +1119,10 @@ export function SchedulerProvider({ children }: { children: React.ReactNode }) {
   );
 
   return <SchedulerCtx.Provider value={value}>{children}</SchedulerCtx.Provider>;
+}
+
+function empName2(s: AppState, id: string | null): string {
+  return s.employees.find((e) => e.id === id)?.name ?? '—';
 }
 
 function durationHoursSafe(start: string, end: string): number {
